@@ -103,12 +103,19 @@ def _legacy_definitions(filename, names, namespace):
 def load_nuclear_interaction(
     name, *, repository_root=None, mass_number=None,
     reference_mass=18.0, mass_exponent=0.3,
+    pairing_strength=None, quadrupole_strength=None,
 ):
     """Load CKI or USDB in the single-particle basis.
 
     Returns ``(interaction, one_body_energies, single_particle_space, path)``.
     The returned ``SingleParticleState`` object exposes the mode encoding and
     symmetry predicates such as :meth:`total_M_zero`.
+
+    Providing either strength selects schematic PP+QQ two-body elements,
+    with an omitted strength treated as zero. CKI or USDB supplies the
+    valence space and single-particle energies. Positive G is attractive
+    for monopole J=0, T=1 pairing. The QQ strength multiplies the signed
+    two-body table (qq.p or qq.sd) in its native normalization.
 
     Set ``mass_number=A`` (total mass including the core) to scale only the
     two-body elements by ``(reference_mass / A)**mass_exponent``. The defaults
@@ -153,6 +160,42 @@ def load_nuclear_interaction(
         else REPOSITORY_ROOT
     )
     path = root / ("data/cki" if normalized == "cki" else "data/usdb.nat")
+    if pairing_strength is not None or quadrupole_strength is not None:
+        pairing = float(0 if pairing_strength is None else pairing_strength)
+        quadrupole = float(0 if quadrupole_strength is None else quadrupole_strength)
+        if not np.isfinite(pairing) or not np.isfinite(quadrupole):
+            raise ValueError("Pairing and quadrupole strengths must be finite")
+        single_particle = namespace["SingleParticleState"](str(path))
+        qq_path = path.with_name("qq.p" if normalized == "cki" else "qq.sd")
+        channels, elements = {}, {}
+        if quadrupole:
+            qq_space = namespace["SingleParticleState"](str(qq_path))
+            if set(qq_space.state_encoding) != set(single_particle.state_encoding):
+                raise ValueError(f"{qq_path} does not match the selected valence space")
+            channels, elements = namespace["scattering_matrix_reader"](str(qq_path))
+            elements = {key: quadrupole * value for key, value in elements.items()}
+        if pairing:
+            orbitals = dict.fromkeys(state[:3] for state in single_particle.state_encoding)
+            for a, b in itertools.combinations_with_replacement(orbitals, 2):
+                pair, reverse = (a, a, b, b), (b, b, a, a)
+                # The decoder supplies the Hermitian counterpart. Add PP
+                # to whichever half is present in the QQ table.
+                keys = [key for key in dict.fromkeys((pair, reverse)) if key in channels]
+                value = -pairing * np.sqrt((a[2] + 0.5) * (b[2] + 0.5))
+                for key in keys or [pair]:
+                    angular, isospin = channels.get(key, ((), ()))
+                    angular = sorted(set(angular) | {0})
+                    isospin = sorted(set(isospin) | {1})
+                    channels[key] = (angular, isospin)
+                    for j, t in itertools.product(angular, isospin):
+                        elements.setdefault((*key, j, t), 0.0)
+                    elements[(*key, 0, 1)] += value
+        interaction = namespace["compute_nuclear_twobody_matrix"](
+            single_particle, channels, elements, mass_number=mass_number,
+            reference_mass=reference_mass, mass_exponent=mass_exponent,
+        )
+        return interaction, single_particle.energies, single_particle, path
+
     interaction, energies = namespace["get_twobody_nuclearshell_model"](
         str(path), mass_number=mass_number, reference_mass=reference_mass,
         mass_exponent=mass_exponent,

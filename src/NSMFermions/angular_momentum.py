@@ -67,6 +67,21 @@ def single_particle_angular_momentum(state_encoding):
     return jx,jy,jz
 
 
+def hfb_j_squared(state, generators):
+    """Return intrinsic <J^2> in units of hbar squared by Wick contraction."""
+    rho, kappa = state.rho, state.kappa
+    identity = np.eye(len(rho))
+    kappa_dagger = kappa.conj().T
+    value = 0.0
+    for j in generators:
+        mean = np.trace(j @ rho)
+        variance = np.trace(
+            j @ rho @ j @ (identity - rho) + j @ kappa @ j.T @ kappa_dagger
+        )
+        value += (mean**2 + variance).real
+    return float(value)
+
+
 def euler_rotation(alpha,beta,gamma,generators):
     """Single-particle active rotation exp(-iaJz)exp(-ibJy)exp(-igJz)."""
     # Only J_y and J_z enter the chosen z-y-z convention.
