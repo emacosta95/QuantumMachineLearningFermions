@@ -6,6 +6,8 @@ See --help for the model and optimizer settings. The NPZ can be loaded with
 np.load(path, allow_pickle=False). All per-point arrays share the `chi` axis.
 The saved tensors reconstruct H(chi) as (h_one_body, v_pp + chi * v_qq).
 Rebuild a vacuum as HFBState(hfb_U[i], hfb_V[i]) or with gaussian_U/V.
+Each vacuum includes the mean, second moment and variance of the valence
+particle numbers, in neutron, proton order.
 """
 
 from __future__ import annotations
@@ -129,15 +131,30 @@ def save_checkpoint(path, model, records):
             temporary.unlink(missing_ok=True)
 
 
+def particle_number_moments(U, V, neutron_modes):
+    """Return mean, second moment and variance in valence (N, Z) order."""
+    proton_modes = np.setdiff1d(np.arange(len(U)), neutron_modes)
+    means = np.empty(2)
+    variances = np.empty(2)
+    for i, modes in enumerate((neutron_modes, proton_modes)):
+        u_species = U[modes]
+        v_species = V[modes]
+        means[i] = np.vdot(v_species, v_species).real
+        # The centered species number operator acting on the vacuum creates
+        # two quasiparticles. Its squared norm is the number variance.
+        pair_creation = u_species.conj().T @ v_species.conj()
+        antisymmetric = pair_creation - pair_creation.T
+        variances[i] = 0.5 * np.vdot(antisymmetric, antisymmetric).real
+    return means, means**2 + variances, variances
+
+
 def record_vacuum(prefix, state, generators, neutron_modes, occupations, ground_state):
     from angular_momentum import hfb_j_squared
 
-    modes = len(state.U)
-    diagonal = state.rho.diagonal().real
-    proton_modes = np.setdiff1d(np.arange(modes), neutron_modes)
     canonical_error = state.canonical_error()
     if not np.isfinite(canonical_error) or canonical_error > 1e-7:
         raise RuntimeError(f"{prefix} vacuum violates canonical relations: {canonical_error}")
+    means, second_moments, variances = particle_number_moments(state.U, state.V, neutron_modes)
     try:
         amplitudes = state.stable_normalized_occupation_amplitudes(occupations)
     except AssertionError:
@@ -148,7 +165,9 @@ def record_vacuum(prefix, state, generators, neutron_modes, occupations, ground_
         f"{prefix}_U": state.U,
         f"{prefix}_V": state.V,
         f"{prefix}_j2": hfb_j_squared(state, generators),
-        f"{prefix}_numbers_N_Z": [diagonal[neutron_modes].sum(), diagonal[proton_modes].sum()],
+        f"{prefix}_numbers_N_Z": means,
+        f"{prefix}_numbers_squared_N_Z": second_moments,
+        f"{prefix}_number_variances_N_Z": variances,
         f"{prefix}_fidelity": abs(np.vdot(ground_state, amplitudes)) ** 2,
         f"{prefix}_pairing_norm": np.linalg.norm(state.kappa),
         f"{prefix}_canonical_error": canonical_error,
@@ -213,7 +232,7 @@ def run_scan(args):
     exact_qq_matrix = exact_qq.matrix
 
     metadata = {
-        "format_version": 1,
+        "format_version": 2,
         "settings": vars(args),
         "repository": str(repository),
         **sources,
@@ -221,6 +240,7 @@ def run_scan(args):
         "exact_sector": "fixed N,Z,M=0",
         "vacuum_convention": "beta = U^dagger c + V^dagger c^dagger",
         "j2_units": "hbar^2",
+        "particle_number_columns": ["valence_neutrons", "valence_protons"],
         "gaussian_objective": "raw squared overlap with exact ground state in full Fock space",
     }
     model = {
@@ -296,6 +316,9 @@ def run_scan(args):
         save_checkpoint(output, model, records)
         message = (f"  E0={exact_energy:.8f}  J2_HFB={row['hfb_j2']:.6g}  "
                    f"FAF={faf.value:.6g}  HFB converged={variational.converged}")
+        mean_n, mean_z = row["hfb_numbers_N_Z"]
+        var_n, var_z = row["hfb_number_variances_N_Z"]
+        message += f"  <N>={mean_n:.8g}  <Z>={mean_z:.8g}  Var(N)={var_n:.6g}  Var(Z)={var_z:.6g}"
         if args.gaussian:
             message += (f"  F_G={row['gaussian_fidelity']:.6g}  J2_G={row['gaussian_j2']:.6g}"
                         f"  Gaussian converged={row['gaussian_converged']}")
